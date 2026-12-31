@@ -1,0 +1,174 @@
+name: Build & Upload Nuvio (TestFlight)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "CFBundleVersion for TestFlight (leave blank to auto-increment)"
+        required: false
+        default: ""
+      upload_testflight:
+        description: "Cloud-sign and upload to TestFlight"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nuvio-ios-testflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Upload Nuvio (Xcode 27)
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      GRADLE_OPTS: -Dfile.encoding=UTF-8
+      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
+      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+
+    steps:
+      - name: Select latest Xcode 27
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Cache Kotlin Native
+        uses: actions/cache@v5
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Resolve build number
+        id: ver
+        run: |
+          BN="${{ inputs.build_number }}"
+          if [ -z "$BN" ]; then
+            BN="$((171 + GITHUB_RUN_NUMBER))"
+          fi
+          echo "build_number=$BN" >> "$GITHUB_OUTPUT"
+          echo "Using CFBundleVersion=$BN"
+
+      - name: Prepare iOS dependencies
+        run: ./scripts/prepare-ios-dependencies.sh
+
+      - name: Archive Release (iphoneos)
+        run: |
+          set -euo pipefail
+          DERIVED="${PWD}/build/ios-derived-tf"
+          ARCHIVE="${PWD}/build/Nuvio.xcarchive"
+
+          env \
+            NUVIO_IOS_DISTRIBUTION=full \
+            CLANG_MODULE_CACHE_PATH="${DERIVED}/ModuleCache.noindex" \
+            SWIFTPM_MODULECACHE_OVERRIDE="${DERIVED}/SwiftPMModuleCache.noindex" \
+            ORG_GRADLE_PROJECT_org.gradle.jvmargs="${NUVIO_GRADLE_JVMARGS}" \
+            ORG_GRADLE_PROJECT_kotlin.native.jvmArgs="${NUVIO_KOTLIN_NATIVE_JVMARGS}" \
+            xcodebuild \
+              -project iosApp/iosApp.xcodeproj \
+              -scheme iosApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "${DERIVED}" \
+              -archivePath "${ARCHIVE}" \
+              DEVELOPMENT_TEAM=5T3LJH68H8 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              MARKETING_VERSION="1.1.0" \
+              CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build_number }}" \
+              archive
+
+          APP="${ARCHIVE}/Products/Applications/Nuvio.app"
+          WIDGET="${APP}/PlugIns/DownloadsWidgetExtension.appex"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ steps.ver.outputs.build_number }}" "${APP}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ steps.ver.outputs.build_number }}" "${WIDGET}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :ApplicationProperties:CFBundleVersion ${{ steps.ver.outputs.build_number }}" "${ARCHIVE}/Info.plist"
+
+          echo "DTSDKName=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "${APP}/Info.plist")"
+          echo "App BundleID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP}/Info.plist")"
+          echo "Widget BundleID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${WIDGET}/Info.plist")"
+          echo "ShortVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Info.plist")"
+          echo "BuildVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP}/Info.plist")"
+          echo "NonExemptEncryption=$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "${APP}/Info.plist")"
+
+      - name: Package Nuvio-unsigned.ipa
+        run: |
+          mkdir -p build/ipa/Payload
+          ditto build/Nuvio.xcarchive/Products/Applications/Nuvio.app build/ipa/Payload/Nuvio.app
+          (cd build/ipa && /usr/bin/zip -qry ../Nuvio-unsigned.ipa Payload)
+          ls -lh build/Nuvio-unsigned.ipa
+
+      - name: Upload Nuvio-unsigned.ipa
+        uses: actions/upload-artifact@v7
+        with:
+          name: Nuvio-unsigned.ipa
+          path: build/Nuvio-unsigned.ipa
+          retention-days: 7
+
+      - name: Cloud-sign and upload to TestFlight
+        if: ${{ inputs.upload_testflight != false }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/asc-key.XXXXXX.p8")"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf %s "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$KEY_FILE"
+
+          cat > build/ExportOptions.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>upload</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>5T3LJH68H8</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath build/Nuvio.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -exportPath build/tf-export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_FILE" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
