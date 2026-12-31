@@ -29,8 +29,12 @@ jobs:
           mkdir -p work
           gh release download "${{ inputs.release_tag }}" \
             -R "${{ github.repository }}" \
-            -p "Nuvio-unsigned.ipa" \
+            -p "*.ipa" \
             -D work
+          IPA_FILE="$(ls work/*.ipa | head -n 1)"
+          if [ "$IPA_FILE" != "work/Nuvio-unsigned.ipa" ]; then
+            mv "$IPA_FILE" work/Nuvio-unsigned.ipa
+          fi
           ls -lh work/Nuvio-unsigned.ipa
 
       - name: Wrap Nuvio.app in minimal xcarchive
