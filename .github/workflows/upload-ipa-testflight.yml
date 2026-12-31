@@ -1,0 +1,130 @@
+name: Cloud-Sign & Upload Prebuilt IPA (TestFlight)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing Nuvio-unsigned.ipa"
+        required: true
+        default: "tf-upload-172"
+      build_number:
+        description: "CFBundleVersion"
+        required: false
+        default: "172"
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    name: Cloud-Sign & Upload to TestFlight (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Download prebuilt Xcode 27.2 IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work
+          gh release download "${{ inputs.release_tag }}" \
+            -R "${{ github.repository }}" \
+            -p "Nuvio-unsigned.ipa" \
+            -D work
+          ls -lh work/Nuvio-unsigned.ipa
+
+      - name: Wrap Nuvio.app in minimal xcarchive
+        run: |
+          set -euo pipefail
+          mkdir -p work/unzipped work/Nuvio.xcarchive/Products/Applications
+          unzip -q work/Nuvio-unsigned.ipa -d work/unzipped
+          ditto work/unzipped/Payload/Nuvio.app work/Nuvio.xcarchive/Products/Applications/Nuvio.app
+
+          APP="work/Nuvio.xcarchive/Products/Applications/Nuvio.app"
+          WIDGET="${APP}/PlugIns/DownloadsWidgetExtension.appex"
+          BN="${{ inputs.build_number }}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BN}" "${APP}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BN}" "${WIDGET}/Info.plist"
+
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Info.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP}/Info.plist")"
+          SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "${APP}/Info.plist")"
+          echo "Wrapped: BundleID=${BUNDLE_ID} ShortVersion=${SHORT_VER} Build=${BN} DTSDKName=${SDK_NAME}"
+
+          cat > work/Nuvio.xcarchive/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>ApplicationProperties</key>
+            <dict>
+              <key>ApplicationPath</key>
+              <string>Applications/Nuvio.app</string>
+              <key>Architectures</key>
+              <array>
+                <string>arm64</string>
+              </array>
+              <key>CFBundleIdentifier</key>
+              <string>${BUNDLE_ID}</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${SHORT_VER}</string>
+              <key>CFBundleVersion</key>
+              <string>${BN}</string>
+              <key>SigningIdentity</key>
+              <string></string>
+              <key>Team</key>
+              <string>5T3LJH68H8</string>
+            </dict>
+            <key>ArchiveVersion</key>
+            <integer>2</integer>
+            <key>CreationDate</key>
+            <date>2026-12-31T20:00:00Z</date>
+            <key>Name</key>
+            <string>Nuvio</string>
+            <key>SchemeName</key>
+            <string>iosApp</string>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Cloud-sign and upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/asc-key.XXXXXX.p8")"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf %s "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$KEY_FILE"
+
+          cat > work/ExportOptions.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>upload</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>5T3LJH68H8</string>
+            <key>uploadSymbols</key>
+            <false/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath work/Nuvio.xcarchive \
+            -exportOptionsPlist work/ExportOptions.plist \
+            -exportPath work/tf-export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_FILE" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
