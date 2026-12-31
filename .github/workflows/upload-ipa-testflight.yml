@@ -46,6 +46,21 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BN}" "${APP}/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BN}" "${WIDGET}/Info.plist"
 
+          # Fix onnxruntime.framework MinimumOSVersion (Info.plist says 13.0, binary minos is higher)
+          if [ -f "${APP}/Frameworks/onnxruntime.framework/Info.plist" ]; then
+            echo "onnxruntime Mach-O minos:"
+            vtool -show-build "${APP}/Frameworks/onnxruntime.framework/onnxruntime" 2>/dev/null | grep -E "minos|sdk" || true
+            /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion 16.1" "${APP}/Frameworks/onnxruntime.framework/Info.plist"
+          fi
+
+          # Ad-hoc sign all embedded frameworks, appex, and app so xcodebuild -exportArchive discovers & re-signs every bundle with the Apple Distribution cloud cert
+          for fw in "${APP}"/Frameworks/*.framework; do
+            [ -d "$fw" ] || continue
+            codesign --force --sign - "$fw"
+          done
+          codesign --force --sign - "${WIDGET}"
+          codesign --force --sign - "${APP}"
+
           SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Info.plist")"
           BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP}/Info.plist")"
           SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "${APP}/Info.plist")"
@@ -71,7 +86,7 @@ jobs:
               <key>CFBundleVersion</key>
               <string>${BN}</string>
               <key>SigningIdentity</key>
-              <string></string>
+              <string>-</string>
               <key>Team</key>
               <string>5T3LJH68H8</string>
             </dict>
