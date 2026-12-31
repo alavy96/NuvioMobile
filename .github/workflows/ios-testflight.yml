@@ -73,7 +73,12 @@ jobs:
           echo "Using CFBundleVersion=$BN"
 
       - name: Prepare iOS dependencies
-        run: ./scripts/prepare-ios-dependencies.sh
+        run: |
+          if [ ! -f local.properties ]; then
+            mkdir -p /tmp/android-sdk-stub
+            printf 'sdk.dir=/tmp/android-sdk-stub\n' > local.properties
+          fi
+          ./scripts/prepare-ios-dependencies.sh
 
       - name: Archive Release (iphoneos)
         run: |
@@ -82,6 +87,7 @@ jobs:
           ARCHIVE="${PWD}/build/Nuvio.xcarchive"
 
           env \
+            CI=1 \
             NUVIO_IOS_DISTRIBUTION=full \
             CLANG_MODULE_CACHE_PATH="${DERIVED}/ModuleCache.noindex" \
             SWIFTPM_MODULECACHE_OVERRIDE="${DERIVED}/SwiftPMModuleCache.noindex" \
@@ -93,6 +99,7 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -destination 'generic/platform=iOS' \
+              -packageAuthorizationProvider netrc \
               -derivedDataPath "${DERIVED}" \
               -archivePath "${ARCHIVE}" \
               DEVELOPMENT_TEAM=5T3LJH68H8 \
