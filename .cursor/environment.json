@@ -1,9 +1,5 @@
 {
   "platform": "macos",
-  "baseInstall": [
-    "brew install openjdk@17"
-  ],
-  "install": [
-    "./scripts/prepare-ios-dependencies.sh"
-  ]
+  "baseInstall": "brew install openjdk@17",
+  "install": "./scripts/prepare-ios-dependencies.sh"
 }
